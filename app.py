@@ -188,7 +188,8 @@ def _blank(v):
 # double-save even though every real field is identical, so they'd otherwise
 # stop the duplicate check from ever matching.
 DUPLICATE_CHECK_EXCLUDE_FIELDS = {
-    'revenue_tracker': {'_id', 'SNo', 'Last Updated', 'Last Modified By'},
+    'revenue_tracker': {'_id', 'SNo', 'Last Updated', 'Last Modified By',
+                        'Property ID (FK → Property Lookup)', 'SQM'},
     'reservation_details': {'_id', 'SL NO', 'Last Updated', 'Last Modified By'},
 }
 
@@ -537,6 +538,133 @@ def sync_common_fields(collection_name, doc, user=None):
                      source='sync', note=f'Copied from {_sheet_label(collection_name)}')
     except Exception as e:
         print(f"sync_common_fields update failed: {e}")
+
+
+# ─── Property Lookup linking ───
+# Bookings carry free-text addresses ("Austrasse 41, 8045 Zurich - 3F Left -S5")
+# while Property Lookup has one row per unit, with floor/side encoded in the
+# Property ID (AU41-3L-...). A booking is linked only when exactly one unit fits.
+
+def _fold(text):
+    text = str(text or '').lower()
+    for a, b in (('ü', 'u'), ('ö', 'o'), ('ä', 'a')):
+        text = text.replace(a, b)
+    return re.split(r'\(?\s*moving\s+from', text)[0]
+
+
+def _street_key(address):
+    """'Hoflistrasse 65a (2nd floor) 8135 ...' -> 'hoflistrasse65a'."""
+    text = re.sub(r'\([^)]*\)', ' ', _fold(address))
+    text = re.sub(r'\bs\s*-?\s*\d\b|-\s*\d+\s+(?=\d)', ' ', text)
+    m = re.match(r'[\s\-]*([a-z][a-z .\-]*?)[\s\-]*(\d+)(?:\s?([a-c])\b)?', text)
+    if not m:
+        return None
+    return re.sub(r'[^a-z]', '', m.group(1)) + m.group(2) + (m.group(3) or '')
+
+
+def _unit_hints(text):
+    """Floor, side, room count and S-number mentioned in a booking's text.
+    A value is None when absent, '?' when the text contradicts itself."""
+    t = _fold(text)
+
+    def only(values):
+        values = set(values)
+        return values.pop() if len(values) == 1 else ('?' if values else None)
+
+    floors = [str(int(a or b)) for a, b in re.findall(r'(\d+)\s*(?:st|nd|rd|th)\s*floor|\b(\d+)\s*f\b', t)]
+    floors = ['G' if f == '0' else f for f in floors]
+    if re.search(r'\bg\s?f\b|ground\s*floor', t):
+        floors.append('G')
+    if re.search(r'basement|-\s?1\s?b\b', t):
+        floors.append('B')
+
+    sides = []
+    pairs = r'(middle|right|left)[\s\-]+(middle|right|left)'
+    for a, b in re.findall(pairs, t):
+        sides.append(a[0].upper() + b[0].upper())
+    rest = re.sub(pairs, ' ', t)
+    sides += [s[0].upper() for s in re.findall(r'\b(left|right|middle)\b', rest)]
+    sides += [s.upper() for s in re.findall(r'\df\s*-\s*([lmr])\b', rest)]
+
+    rooms = [float(r) for r in re.findall(r'(?<![\d.])(\d(?:\.5)?)\s*,?\s*(?:room|zi|zimmer)', t)]
+    rooms += [float(r) for r in re.findall(r'(?<![\d.])(\d\.5)(?![\d.])', t)]
+    units = [int(s) for s in re.findall(r'\bs\s*-?\s*(\d)\b', t)]
+    return only(floors), only(sides), only(rooms), only(units)
+
+
+def match_property(address, room_text, properties):
+    """The one Property Lookup row this booking belongs to, or None."""
+    key = _street_key(address)
+    if not key:
+        return None
+    candidates = [p for p in properties if _street_key(p.get('Full Address')) == key]
+    floor, side, rooms, unit = _unit_hints(f'{address} | {room_text}')
+    if str(room_text or '').strip().replace('.', '', 1).isdigit():
+        rooms = float(str(room_text).strip())
+    if '?' in (floor, side, rooms, unit):
+        return None
+    if not rooms and re.search(r'parking|garage', _fold(f'{address} {room_text}')):
+        return None
+
+    def code(p):
+        parts = str(p.get('Property ID (FK)') or '').split('-')
+        m = re.match(r'(\d+|G|B)([LMR]*)$', parts[1] if len(parts) > 1 else '')
+        return m.groups() if m else (None, '')
+
+    def fits(p):
+        p_floor, p_side = code(p)
+        try:
+            p_rooms = float(p.get('Rooms'))
+        except (TypeError, ValueError):
+            p_rooms = None
+        return not ((floor and p_floor and floor != p_floor)
+                    or (side and p_side and side != p_side)
+                    or (rooms and p_rooms and rooms != p_rooms))
+
+    if unit:
+        numbered = [p for p in candidates if _unit_hints(p.get('Full Address'))[3] == unit]
+        if numbered:
+            candidates = numbered
+    candidates = [p for p in candidates if fits(p)]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def link_bookings_to_properties(user=None, dry_run=False):
+    """Fill blank property fields on both booking sheets from Property
+    Lookup. Never overwrites a value that is already there."""
+    db_inst = get_db()
+    properties = [p for p in db_inst['property_lookup'].find({}) if not _blank(p.get('Property ID (FK)'))]
+    sheets = (
+        ('revenue_tracker', 'Property Address', 'Rooms',
+         (('Property ID (FK → Property Lookup)', 'Property ID (FK)'), ('City', 'City'),
+          ('Rooms', 'Rooms'), ('SQM', 'SQM'), ('Own/Sublet', 'Own/Sublet'))),
+        ('reservation_details', 'Address', 'Room Specification',
+         (('Room Specification', 'Rooms'),)),
+    )
+    changes = []
+    for name, address_field, room_field, field_map in sheets:
+        for doc in list(db_inst[name].find({})):
+            prop = match_property(doc.get(address_field), doc.get(room_field), properties)
+            if not prop:
+                continue
+            updates = {}
+            for field, source_field in field_map:
+                value = prop.get(source_field)
+                if source_field == 'Own/Sublet':
+                    value = {'OWN': 'Own', 'SUB': 'Sublet'}.get(str(value).strip().upper(), value)
+                if _blank(doc.get(field)) and not _blank(value):
+                    updates[field] = value
+            if not updates:
+                continue
+            changes.append((name, doc, prop, updates))
+            if not dry_run:
+                db_inst[name].update_one({'_id': doc['_id']}, {'$set': updates})
+                log_edit(name, 'edit', user, doc['_id'], before=doc, after={**doc, **updates},
+                         source='sync', note='Filled in from Property Lookup')
+    if not dry_run:
+        for name in {c[0] for c in changes}:
+            mark_collection_updated(name)
+    return changes
 
 
 def datetime_to_iso_z(dt):
@@ -1208,6 +1336,7 @@ def create_data(collection):
                 user = _request_user(data)
                 log_edit(collection, 'add', user, result.inserted_id, after=data)
                 sync_common_fields(collection, data, user)
+            link_bookings_to_properties(user)
             return jsonify({'success': True, 'message': 'Record created successfully.', 'id': str(result.inserted_id)})
         return jsonify({'success': False, 'message': 'Failed to create record.'}), 400
     except Exception as e:
@@ -1728,6 +1857,7 @@ def update_guest_client_record(collection, doc_id):
             if updated_doc:
                 log_edit(collection, 'edit', user, oid, before=before_doc, after=updated_doc)
                 sync_common_fields(collection, updated_doc, user)
+                link_bookings_to_properties(user)
             # If this edit made the record identical to another one (every
             # real field the same), drop the newer of the two automatically.
             dedupe_after_save(collection, oid, user)
@@ -1774,6 +1904,7 @@ def add_guest_client_record(collection):
             user = _request_user(data)
             log_edit(collection, 'add', user, result.inserted_id, after=data)
             sync_common_fields(collection, data, user)
+            link_bookings_to_properties(user)
 
         return jsonify({
             'success': True,
